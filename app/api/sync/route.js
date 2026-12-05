@@ -150,6 +150,12 @@ async function syncEénDag(datumStr, { schrijf = true } = {}) {
   const winstPg = berekenSomVerkoop('Pg');
   const nettoKosten = kostenGb + kostenGc - winstBg - winstPg;
 
+  // Prijs per kWh in het Jaaroverzicht: wat het net kostte (inkoop, Gb+Gc) en de gemiddelde all-in uurprijs
+  // van die dag (ongewogen over de uren, de marktreferentie).
+  const inkoopKosten = kostenGb + kostenGc;
+  const uurPrijzen = Object.values(prijsPerUur);
+  const marktGem = uurPrijzen.length ? uurPrijzen.reduce((a, b) => a + b, 0) / uurPrijzen.length : null;
+
   if (schrijf) {
     await upsertEnergieData({
       datum:           datumStr,
@@ -160,6 +166,8 @@ async function syncEénDag(datumStr, { schrijf = true } = {}) {
       winst_euro:      totaalWinst,
       bat_meerwaarde:  batMeerwaarde,
       netto_kosten:    nettoKosten,
+      inkoop_kosten:   inkoopKosten,
+      markt_gem:       marktGem,
     });
   }
 
@@ -184,6 +192,8 @@ async function syncEénDag(datumStr, { schrijf = true } = {}) {
     socBegin:      socRand ? socRand.begin : null,
     socEind:       socRand ? socRand.eind : null,
     nettoKosten:   nettoKosten.toFixed(2),
+    inkoopKosten:  inkoopKosten.toFixed(2),
+    marktGem:      marktGem == null ? null : marktGem.toFixed(4),
     salderingActief,
     opgeslagen:    schrijf,
   };

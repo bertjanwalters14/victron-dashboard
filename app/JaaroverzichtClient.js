@@ -39,6 +39,12 @@ const HANDMATIGE_MAANDEN = [
   voorschot: VOORSCHOT_PER_MAAND,
   dagen: null,
   bron: 'anwb',
+  // Optioneel in te vullen uit de ANWB-app of de jaarafrekening: dan verschijnt ook voor deze maand
+  // de eigen prijs per kWh. verbruikKwh = verbruik, importKwh = uit het net afgenomen,
+  // inkoopKosten = wat die afname kostte (EUR). Leeg laten = "–" in het overzicht.
+  verbruikKwh: m.verbruikKwh ?? null,
+  importKwh: m.importKwh ?? null,
+  inkoopKosten: m.inkoopKosten ?? null,
 }));
 
 // Contractjaar loopt niet met het kalenderjaar mee maar met de ingangsdatum: 9 november.
@@ -51,6 +57,26 @@ const ANKER_JAAR = 2025, ANKER_MAAND = 10; // november = index 10
 const WERKELIJKE_EINDSTAND = {
   '-1': 8.71, // 9 nov 2024 -- 9 nov 2025, factuur 300007999: €8,71 te betalen
 };
+
+// Gemiddelde ALL-IN marktprijs per maand (EUR/kWh, ongewogen over alle uren; kale EnergyZero-prijs
+// + opslag/energiebelasting/btw volgens de ANWB-opbouw, zelfde formule als /api/sync). Referentie
+// om de eigen inkoopprijs aan te toetsen en om een maand met dezelfde maand vorig jaar te vergelijken.
+// Eenmalig opgehaald (7 dec 2026). VRM-maanden gebruiken waar mogelijk de dagwaarden uit de database
+// (kolom markt_gem), dit is de terugval en de bron voor de maanden van vóór de VRM-installatie.
+// '2024-11' = 9 t/m 30 november (contractjaar begint op de 9e); '-a' = 1 t/m 8, '-b' = vanaf 9 november.
+const MARKT_GEM = {
+  '2024-11': 0.2657, '2024-12': 0.2653,
+  '2025-01': 0.2759, '2025-02': 0.2869, '2025-03': 0.2457, '2025-04': 0.2253, '2025-05': 0.2124, '2025-06': 0.2166,
+  '2025-07': 0.2406, '2025-08': 0.2249, '2025-09': 0.2286, '2025-10': 0.2343, '2025-11': 0.2481, '2025-11-a': 0.2335, '2025-11-b': 0.2534,
+  '2025-12': 0.2407,
+  '2026-01': 0.2649, '2026-02': 0.2472, '2026-03': 0.2544, '2026-04': 0.2371, '2026-05': 0.2496, '2026-06': 0.268,
+  '2026-07': 0.2629, '2026-08': 0.2865, '2026-09': 0.3189, '2026-10': 0.3427, '2026-11': 0.4172, '2026-11-a': 0.4404, '2026-11-b': 0.4088,
+};
+
+// Zelfde maand een jaar eerder (voor de vergelijking). '2026-11-b' -> '2025-11-b'.
+function vorigJaarKey(key) {
+  return `${parseInt(key.slice(0, 4), 10) - 1}${key.slice(4)}`;
+}
 
 function daysInMonth(jaar, maandIdx) {
   return new Date(jaar, maandIdx + 1, 0).getDate();
@@ -103,9 +129,18 @@ function berekenMaanden(data) {
         cyclus: cyclusVanDag(d.getFullYear(), d.getMonth(), d.getDate()),
         deel: splits ? (voorDeNegende ? '1 t/m 8 nov' : 'vanaf 9 nov') : null,
         nettoKosten: 0, voorschot: 0, dagen: 0,
+        verbruikKwh: 0, importKwh: 0, inkoopKosten: 0, importKwhMetInkoop: 0, marktSom: 0, marktDagen: 0,
       });
     }
     const m = perMaand.get(key);
+    m.verbruikKwh += parseFloat(r.verbruik_kwh) || 0;
+    // Inkoop per kWh alleen over dagen waarvan inkoop_kosten bekend is (oudere dagen krijgen het na een backfill).
+    if (r.inkoop_kosten != null) {
+      m.inkoopKosten += parseFloat(r.inkoop_kosten);
+      m.importKwhMetInkoop += parseFloat(r.net_import_kwh) || 0;
+    }
+    m.importKwh += parseFloat(r.net_import_kwh) || 0;
+    if (r.markt_gem != null) { m.marktSom += parseFloat(r.markt_gem); m.marktDagen += 1; }
     m.nettoKosten += parseFloat(r.netto_kosten);
     m.voorschot += VOORSCHOT_PER_MAAND / daysInMonth(d.getFullYear(), d.getMonth());
     m.dagen += 1;
@@ -141,6 +176,66 @@ function berekenCycli(maanden) {
         isOfficieel: officieel != null,
       };
     });
+}
+
+// Prijzen per kWh voor één maandrij. Alles null als het niet te berekenen is (dan toont de tabel "–").
+//  jij   = wat je gemiddeld betaalde per kWh die je uit het net haalde (inkoopkosten / afname)
+//  netto = netto kosten (na teruglevering) gedeeld door het verbruik; in de zomer laag of negatief door zon
+//  markt = gemiddelde all-in uurprijs van die maand; vorig = dezelfde maand een jaar eerder
+function prijzenPerKwh(m) {
+  const afname = m.importKwhMetInkoop != null ? m.importKwhMetInkoop : m.importKwh;
+  const jij = m.inkoopKosten != null && m.inkoopKosten !== 0 && afname > 0 ? m.inkoopKosten / afname : null;
+  const netto = m.verbruikKwh > 0 ? m.nettoKosten / m.verbruikKwh : null;
+  const markt = m.marktDagen > 0 ? m.marktSom / m.marktDagen : (MARKT_GEM[m.key] ?? null);
+  const vorig = MARKT_GEM[vorigJaarKey(m.key)] ?? null;
+  return { jij, netto, markt, vorig };
+}
+
+const eur3 = (x) => (x == null ? '–' : `€${x.toFixed(3).replace('.', ',')}`);
+
+function PrijsTabel({ maanden }) {
+  const rijen = maanden.map(m => ({ m, ...prijzenPerKwh(m) }));
+  if (!rijen.some(r => r.jij != null || r.netto != null || r.markt != null)) return null;
+  return (
+    <div className="bg-gray-800 rounded-xl overflow-hidden mt-3">
+      <p className="text-gray-300 text-sm font-medium px-3 pt-3 sm:px-4">Prijs per kWh</p>
+      <table className="w-full text-xs sm:text-sm">
+        <thead>
+          <tr className="text-gray-400 text-[11px] sm:text-xs border-b border-gray-700">
+            <th className="text-left font-normal p-2 sm:p-3">Maand</th>
+            <th className="text-right font-normal p-2 sm:p-3" title="Uit het net gehaald: inkoopkosten gedeeld door de afgenomen kWh">Jij betaalt</th>
+            <th className="text-right font-normal p-2 sm:p-3 hidden sm:table-cell" title="Netto kosten (na teruglevering) gedeeld door je verbruik">Netto/verbruik</th>
+            <th className="text-right font-normal p-2 sm:p-3" title="Gemiddelde all-in uurprijs van de maand">Markt</th>
+            <th className="text-right font-normal p-2 sm:p-3" title="Markt tegenover dezelfde maand een jaar eerder">Markt vs vorig jaar</th>
+          </tr>
+        </thead>
+        <tbody>
+          {rijen.map(({ m, jij, netto, markt, vorig }) => {
+            const verschil = markt != null && vorig != null ? (markt / vorig - 1) * 100 : null;
+            return (
+              <tr key={m.key} className="border-b border-gray-700/50 last:border-0">
+                <td className="p-2 sm:p-3 capitalize">
+                  {maandNaam(m.jaar, m.maandIdx)}
+                  {m.deel && <span className="text-gray-500 text-[10px] sm:text-xs ml-1 whitespace-nowrap normal-case">({m.deel})</span>}
+                </td>
+                <td className="p-2 sm:p-3 text-right text-gray-300 whitespace-nowrap">{eur3(jij)}</td>
+                <td className="p-2 sm:p-3 text-right text-gray-300 whitespace-nowrap hidden sm:table-cell">{eur3(netto)}</td>
+                <td className="p-2 sm:p-3 text-right text-gray-300 whitespace-nowrap">{eur3(markt)}</td>
+                <td className={`p-2 sm:p-3 text-right whitespace-nowrap ${verschil == null ? 'text-gray-500' : verschil > 0 ? 'text-red-400' : 'text-green-400'}`}>
+                  {verschil == null ? '–' : `${verschil > 0 ? '+' : ''}${verschil.toFixed(0)}%`}
+                </td>
+              </tr>
+            );
+          })}
+        </tbody>
+      </table>
+      <p className="text-gray-500 text-[11px] sm:text-xs px-3 pb-3 sm:px-4">
+        Jij betaalt = inkoopkosten per afgenomen kWh. Markt = gemiddelde all-in uurprijs van de maand
+        (ongewogen). Ligt je prijs onder de markt, dan haalde je stroom gemiddeld goedkoper binnen dan
+        het maandgemiddelde, bijvoorbeeld door je accu. Een streepje betekent geen kWh-gegevens voor die maand.
+      </p>
+    </div>
+  );
 }
 
 function CyclusSectie({ cyclus, isHuidig }) {
@@ -212,6 +307,7 @@ function CyclusSectie({ cyclus, isHuidig }) {
           </table>
         </div>
       )}
+      {open && <PrijsTabel maanden={cyclus.maanden} />}
     </div>
   );
 }
