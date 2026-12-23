@@ -1,8 +1,11 @@
 'use client';
-import { useState, useEffect, useTransition, useCallback } from 'react';
+import { useState, useEffect, useTransition, useCallback, Fragment } from 'react';
 import { ComposedChart, Bar, Line, Cell, XAxis, YAxis, Tooltip, ResponsiveContainer, CartesianGrid, Legend, ReferenceLine, ReferenceArea } from 'recharts';
 import { useRouter } from 'next/navigation';
-import { setBalansOverslaan, setBalansPlan, setKeepCharged, setVerkoopPauze, setSchedule, setReserveSoc } from './actions';
+import { setBalansOverslaan, setBalansPlan, setKeepCharged, setVerkoopPauze, setSchedule, setReserveSoc, setModules } from './actions';
+import IndeelKnop from './IndeelKnop';
+import PrijsKaart from './PrijsKaart';
+import { bouwUren } from '@/lib/vrmplan';
 import TabBar from './TabBar';
 import HoldKaart from './HoldKaart';
 
@@ -63,9 +66,9 @@ function StroomTooltip({ active, payload, label }) {
   return (
     <div style={{ background: 'var(--chart-tip-bg)', border: '1px solid var(--chart-tip-border)', borderRadius: 8, padding: '8px 11px', color: 'var(--chart-tip-text)', fontSize: 12, lineHeight: 1.6 }}>
       <div style={{ fontWeight: 'bold', marginBottom: 4, fontSize: 13 }}>{label}</div>
-      {payload.filter(p => Math.abs(p.value) > 0.01).map(p => (
-        <div key={p.dataKey} style={{ color: p.fill }}>{p.name}: {Math.abs(p.value).toFixed(2)} kWh</div>
-      ))}
+      {payload.filter(p => p.value != null && (String(p.dataKey).startsWith('soc') || Math.abs(p.value) > 0.01)).map(p => String(p.dataKey).startsWith('soc')
+        ? <div key={p.dataKey} style={{ color: p.stroke }}>{p.name}: {p.value}%</div>
+        : <div key={p.dataKey} style={{ color: p.color }}>{p.name}: {Math.abs(p.value).toFixed(2)} kWh</div>)}
     </div>
   );
 }
@@ -117,13 +120,22 @@ function StroomTotalen({ uren }) {
   );
 }
 
-function EnergieStromenChart() {
+// Met `plan` erbij toont vandaag ook de rest van de dag zoals VRM die verwacht (licht), met de accu als lijn, en kun je
+// door naar morgen zodra VRM die heeft gepland. De totalen van vandaag blijven wat er echt gebeurd is.
+function EnergieStromenChart({ plan, nu }) {
   const [datum, setDatum] = useState(vandaagNL());
   const [uren, setUren] = useState(null);
   const [fout, setFout] = useState(false);
   const isVandaag = datum === vandaagNL();
+  const nlDag = (t) => new Date(t).toLocaleDateString('sv-SE', { timeZone: 'Europe/Amsterdam' });
+  const planUren = plan ? bouwUren(plan, nu).map(u => ({ ...u, dag: nlDag(u.t), uur: new Date(u.t).toLocaleTimeString('nl-NL', { hour: '2-digit', minute: '2-digit', timeZone: 'Europe/Amsterdam' }) })) : [];
+  const morgen = dagVerschuiven(vandaagNL(), 1);
+  const heeftMorgen = planUren.some(u => u.dag === morgen);
+  const isMorgen = datum === morgen;
+  const laatste = isMorgen || (isVandaag && !heeftMorgen);
 
   useEffect(() => {
+    if (datum > vandaagNL()) return;   // morgen is alleen planning
     let genegeerd = false;
     fetch(`/api/energiestromen?datum=${datum}`)
       .then(r => r.json())
@@ -140,37 +152,62 @@ function EnergieStromenChart() {
     <div className="flex items-center gap-2 mb-2">
       <button type="button" onClick={() => setDatum(d => dagVerschuiven(d, -1))}
         className="px-2 py-1 rounded bg-gray-700 hover:bg-gray-600 text-xs text-gray-200">← Vorige dag</button>
-      <span className="text-xs text-gray-400 min-w-[90px] text-center">{formatDagLabel(datum)}</span>
-      <button type="button" onClick={() => setDatum(d => dagVerschuiven(d, 1))} disabled={isVandaag}
+      <span className="text-xs text-gray-400 min-w-[90px] text-center">{isMorgen ? 'Morgen' : formatDagLabel(datum)}</span>
+      <button type="button" onClick={() => setDatum(d => dagVerschuiven(d, 1))} disabled={laatste}
         className="px-2 py-1 rounded bg-gray-700 hover:bg-gray-600 text-xs text-gray-200 disabled:opacity-30 disabled:cursor-not-allowed">Volgende dag →</button>
     </div>
   );
 
-  if (fout) return <>{nav}<p className="text-xs text-gray-500">Energiestromen nu niet beschikbaar.</p></>;
-  if (!uren) return <>{nav}<p className="text-xs text-gray-500">Laden…</p></>;
-  if (!uren.length) return <>{nav}<p className="text-xs text-gray-500">Geen data voor deze dag.</p></>;
+  if (!isMorgen) {
+    if (fout) return <>{nav}<p className="text-xs text-gray-500">Energiestromen nu niet beschikbaar.</p></>;
+    if (!uren) return <>{nav}<p className="text-xs text-gray-500">Laden…</p></>;
+  }
+
+  // Vandaag: tot het lopende uur de echte uren, daarna de planning (het lopende uur = al gebeurd plus de rest).
+  const vooruit = planUren.filter(u => u.dag === datum && (isMorgen || u.toekomst));
+  const vanaf = isMorgen ? '00:00' : vooruit[0]?.uur ?? '24:00';
+  const socVan = new Map(planUren.filter(u => u.dag === datum).map(u => [u.uur, u]));
+  const echt = isMorgen ? [] : uren.filter(u => u.uur < vanaf).map(u => ({ ...u, soc: socVan.get(u.uur)?.soc ?? null, socPlan: socVan.get(u.uur)?.socPlan ?? null }));
+  const rijen = [...echt, ...vooruit];
+  if (!rijen.length) return <>{nav}<p className="text-xs text-gray-500">Geen data voor deze dag.</p></>;
+
+  const metSoc = rijen.some(u => u.soc != null || u.socPlan != null);
+  // Met de accu-lijn erbij: nul in het midden, net als VRM.
+  const hoogste = Math.max(0, ...rijen.map(u => Math.max(u.Pc + u.Pb + u.Pg + u.Bc + u.Bg, -(u.Gc + u.Gb))));
+  const schaal = Math.max(1, Math.ceil(hoogste * 2) / 2);
+  const staaf = (k, naam) => (
+    <Bar yAxisId="kwh" dataKey={k} name={naam} stackId="stroom" fill={STROOM_KLEUR[k]}>
+      {rijen.map((u, i) => <Cell key={i} fill={STROOM_KLEUR[k]} fillOpacity={u.toekomst ? 0.35 : 1} stroke={u.toekomst && u[k] ? STROOM_KLEUR[k] : 'none'} />)}
+    </Bar>
+  );
 
   return (
     <>
     {nav}
     <ResponsiveContainer width="100%" height={260}>
-      <ComposedChart data={uren} margin={{ top: 5, right: 5, left: -10, bottom: 5 }} barCategoryGap="15%" stackOffset="sign">
+      <ComposedChart data={rijen} margin={{ top: 5, right: 5, left: -10, bottom: 5 }} barCategoryGap="15%" stackOffset="sign">
         <CartesianGrid strokeDasharray="3 3" stroke="var(--chart-grid)" />
         <XAxis dataKey="uur" tick={{ fontSize: 10, fill: 'var(--chart-tick)' }} interval="preserveStartEnd" minTickGap={24} />
-        <YAxis tick={{ fontSize: 10, fill: 'var(--chart-tick)' }} />
+        {metSoc
+          ? <YAxis yAxisId="kwh" domain={[-schaal, schaal]} ticks={[-schaal, -schaal / 2, 0, schaal / 2, schaal]} tick={{ fontSize: 10, fill: 'var(--chart-tick)' }} />
+          : <YAxis yAxisId="kwh" tick={{ fontSize: 10, fill: 'var(--chart-tick)' }} />}
+        {metSoc && <YAxis yAxisId="soc" orientation="right" domain={[0, 100]} tick={{ fontSize: 10, fill: 'var(--chart-tick)' }} />}
         <Tooltip content={<StroomTooltip />} cursor={{ fill: 'rgba(255,255,255,0.06)' }} />
         <Legend wrapperStyle={{ fontSize: 11 }} formatter={legendTekst} />
-        <ReferenceLine y={0} stroke="#6b7280" />
-        <Bar dataKey="Bg" name="Accu → net" stackId="stroom" fill={STROOM_KLEUR.Bg} />
-        <Bar dataKey="Pg" name="PV → net" stackId="stroom" fill={STROOM_KLEUR.Pg} />
-        <Bar dataKey="Pb" name="PV → accu" stackId="stroom" fill={STROOM_KLEUR.Pb} />
-        <Bar dataKey="Pc" name="PV → verbruik" stackId="stroom" fill={STROOM_KLEUR.Pc} />
-        <Bar dataKey="Bc" name="Accu → verbruik" stackId="stroom" fill={STROOM_KLEUR.Bc} />
-        <Bar dataKey="Gc" name="Net → verbruik" stackId="stroom" fill={STROOM_KLEUR.Gc} />
-        <Bar dataKey="Gb" name="Net → accu" stackId="stroom" fill={STROOM_KLEUR.Gb} />
+        <ReferenceLine yAxisId="kwh" y={0} stroke="#6b7280" />
+        {staaf('Bg', 'Accu → net')}
+        {staaf('Pg', 'PV → net')}
+        {staaf('Pb', 'PV → accu')}
+        {staaf('Pc', 'PV → verbruik')}
+        {staaf('Bc', 'Accu → verbruik')}
+        {staaf('Gc', 'Net → verbruik')}
+        {staaf('Gb', 'Net → accu')}
+        {metSoc && <Line yAxisId="soc" type="monotone" dataKey="soc" name="Accu %" stroke="#a855f7" dot={false} strokeWidth={2.5} />}
+        {metSoc && <Line yAxisId="soc" type="monotone" dataKey="socPlan" name="Accu-doel VRM %" stroke="#a855f7" strokeDasharray="5 4" dot={false} strokeWidth={2.5} connectNulls />}
       </ComposedChart>
     </ResponsiveContainer>
-    <StroomTotalen uren={uren} />
+    {isMorgen && <p className="mt-2 text-xs text-gray-500">Totalen voor morgen zijn verwachtingen.</p>}
+    <StroomTotalen uren={isMorgen ? vooruit : uren} />
     </>
   );
 }
@@ -435,18 +472,21 @@ function ReserveEditor({ initial }) {
 }
 
 // Statuskaart: modus, SOC groot, voortgangsbalk met de verkoop-bodem (reserve) als streepje erin.
-function HeroKaart({ s, bijgewerkt, reserveSoc }) {
+function HeroKaart({ s, bijgewerkt, reserveSoc, eigen, vrmDoel }) {
+  // De ondergrens die echt geldt: bij eigen sturing onze verkoopbodem, anders het Minimum SOC van VRM.
+  const grens = eigen ? reserveSoc : (s.dbg?.vrmMinSoc ?? null);
   // Alles op deze kaart (SOC, modus, planning) komt uit dezelfde push van Node-RED en heeft dus één tijdstip.
   const soc = s.soc != null ? Math.round(s.soc) : null;
   const kwh = soc != null ? (soc / 100) * 32 : null;
   const balkKleur = soc == null ? 'bg-gray-600' : soc < 20 ? 'bg-red-500' : soc < 50 ? 'bg-amber-500' : 'bg-green-500';
-  const mk = modeColor(s.mode);
+  const mk = eigen ? modeColor(s.mode) : '#a855f7';
+  const pil = eigen ? (s.mode || '—') : vrmDoel != null ? `VRM stuurt · doel ${vrmDoel}%` : 'VRM stuurt';
   const tijd = bijgewerkt ? new Date(bijgewerkt).toLocaleTimeString('nl-NL', { hour: '2-digit', minute: '2-digit', timeZone: 'Europe/Amsterdam' }) : '—';
   return (
     <div className={`${KAART} p-5`}>
       <div className="mb-3 flex items-center justify-between gap-2">
         <span className="inline-flex items-center gap-2 rounded-full px-3 py-1 text-sm font-medium" style={{ background: mk + '26', color: mk }}>
-          <span className="h-1.5 w-1.5 rounded-full" style={{ background: mk }} />{s.mode || '—'}
+          <span className="h-1.5 w-1.5 rounded-full" style={{ background: mk }} />{pil}
         </span>
         <span className="text-xs text-gray-500" title="Tijdstip van de laatste status van Node-RED (elke 20 min, en direct na een wijziging aan een knop)">bijgewerkt {tijd}</span>
       </div>
@@ -457,11 +497,11 @@ function HeroKaart({ s, bijgewerkt, reserveSoc }) {
       </div>
       <div className="relative mt-4 h-2 rounded-full bg-gray-800">
         <div className={`h-full rounded-full ${balkKleur}`} style={{ width: `${soc ?? 0}%` }} />
-        <div className="absolute -top-1 h-4 w-px bg-gray-300" style={{ left: `${reserveSoc}%` }} />
+        {grens != null && <div className="absolute -top-1 h-4 w-px bg-gray-300" style={{ left: `${grens}%` }} />}
       </div>
       <div className="relative mt-1.5 h-4 text-[11px] text-gray-500">
         <span className="absolute left-0">0%</span>
-        <span className="absolute -translate-x-1/2 text-gray-400" style={{ left: `${reserveSoc}%` }}>reserve {reserveSoc}%</span>
+        {grens != null && <span className="absolute -translate-x-1/2 text-gray-400" style={{ left: `${grens}%` }}>{eigen ? 'reserve' : 'minimum'} {grens}%</span>}
         <span className="absolute right-0">100%</span>
       </div>
       {s.balansDagen != null && <div className="mt-2 text-xs text-gray-500">Laatste 100%: {s.balansDagen === 0 ? 'vandaag' : `${s.balansDagen} dgn geleden`}</div>}
@@ -491,7 +531,9 @@ function SchakelKaart({ titel, sub, subKleur, aan, onToggle, bezig, aanKleur, ch
 
 const schemaTxt = (sch) => (sch && sch.enabled ? `Schema ${sch.start}–${sch.end} staat aan` : null);
 
-export default function EssClient({ status, forecast, bijgewerkt, cellen, balansOverslaan, balansPlan, keepCharged, verkoopPauze, keepChargedSchedule, verkoopPauzeSchedule, reserveSoc }) {
+export default function EssClient({ status, forecast, bijgewerkt, cellen, balansOverslaan, balansPlan, keepCharged, verkoopPauze, keepChargedSchedule, verkoopPauzeSchedule, reserveSoc, modules, prijzen, vrmPlan, nu }) {
+  const [aan, setAan] = useState(modules);
+  const [indeelFout, setIndeelFout] = useState('');
   const alle = pvDirectAlsPvNet((forecast || []).map(d => ({ ...d })));
   const nuUur = ('0' + new Date().getHours()).slice(-2) + ':00';   // huidig uur, bijv. "14:00"
   const s = status || {};
@@ -544,23 +586,46 @@ export default function EssClient({ status, forecast, bijgewerkt, cellen, balans
     startTransition(async () => { await setVerkoopPauze(next); volg(); });
   }
 
+  function bewaarIndeling(next) {
+    setAan(next);
+    setIndeelFout('');
+    startTransition(async () => {
+      try { await setModules(next); } catch { setIndeelFout('Opslaan lukte niet'); }
+    });
+  }
+
+  const wisselModule = (id) => bewaarIndeling({ ...aan, [id]: !aan[id] });
+  function schuifModule(id, stap) {
+    const volgorde = [...aan.volgorde];
+    const i = volgorde.indexOf(id), j = i + stap;
+    if (i < 0 || j < 0 || j >= volgorde.length) return;
+    [volgorde[i], volgorde[j]] = [volgorde[j], volgorde[i]];
+    bewaarIndeling({ ...aan, volgorde });
+  }
+
+  const uurNu = prijzen.find(p => nu >= p.t && nu < p.t + 3600000);
+  const vrmDoel = vrmPlan?.socPlan.findLast(([t]) => t <= nu)?.[1] ?? null;
+  const euro3 = (v) => (v != null ? `€${Number(v).toFixed(3).replace('.', ',')}` : '—');
   const prijsNu = s.buy != null ? `€${Number(s.buy).toFixed(3).replace('.', ',')}` : '—';
 
-  return (
-    <main className="min-h-screen bg-gray-950 text-gray-50">
-      <div className="mx-auto max-w-5xl px-4 py-5 md:py-8">
-        <TabBar />
-
+  const blokken = {
+    accu: (<>
         <section className="mb-3 grid gap-3 md:grid-cols-[1.4fr_1fr]">
-          <HeroKaart s={s} bijgewerkt={bijgewerkt} reserveSoc={reserveSoc} />
+          <HeroKaart s={s} bijgewerkt={bijgewerkt} reserveSoc={reserveSoc} eigen={aan.sturing} vrmDoel={vrmDoel} />
           <div className="grid grid-cols-2 content-start gap-3">
-            <Tegel label="Prijs nu" waarde={prijsNu} sub="inkoop all-in" />
-            <Tegel label="Verkoop nu" waarde={s.sell != null ? `€${Number(s.sell).toFixed(3).replace('.', ',')}` : '—'} sub="teruglevering" />
+            {!aan.prijzen && <>
+              <Tegel label="Prijs nu" waarde={uurNu ? euro3(uurNu.koop) : prijsNu} sub="inkoop all-in" />
+              <Tegel label="Verkoop nu" waarde={euro3(uurNu ? uurNu.terug : s.sell)} sub="teruglevering" />
+            </>}
             <CelTegel dbg={s.dbg} />
             <PakTegel dbg={s.dbg} />
           </div>
         </section>
-
+    </>),
+    prijzen: (<>
+        <PrijsKaart prijzen={prijzen} nu={nu} />
+    </>),
+    sturing: (<>
         <section className="mb-3 grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
           <SchakelKaart titel="Balanceren overslaan" aan={overslaan} onToggle={toggleBalans} bezig={pending} aanKleur="bg-blue-600"
             sub={overslaan ? 'Vandaag geen balansdag (tot middernacht)' : plan === 'vandaag' ? 'Vandaag gepland als balansdag' : plan === 'morgen' ? 'Morgen gepland als balansdag' : (s.balansDoel && !geenBalansdag ? 'Balansdag staat aan, zet aan om over te slaan' : 'Balanceert alleen als het nodig is')}
@@ -595,7 +660,8 @@ export default function EssClient({ status, forecast, bijgewerkt, cellen, balans
             Balancering nodig ({s.balansDagen} dagen geen 100%), gepland op de zonnigste dag: <b>{s.balansDoel}</b>
           </div>
         )) : null}
-
+    </>),
+    voorspelling: (<>
         <section className={`${KAART} mb-3 p-4 md:p-5`}>
           <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
             <h2 className="font-semibold text-gray-200">Voorspelling</h2>
@@ -654,7 +720,8 @@ export default function EssClient({ status, forecast, bijgewerkt, cellen, balans
             <span style={{ color: '#c084fc' }}> ■</span> PV → net
           </p>
         </section>
-
+    </>),
+    weer: (<>
         <section className={`${KAART} mb-3 p-4 md:p-5`}>
           <h2 className="mb-1 font-semibold text-gray-200">Weer en zon</h2>
           <p className="mb-2 text-xs text-gray-500">Zon per uur op een vaste as van 0 tot {PV_MAX_KWH_PER_UUR} kWh, zodat een zonnige en een sombere dag er ook echt anders uitzien</p>
@@ -672,12 +739,24 @@ export default function EssClient({ status, forecast, bijgewerkt, cellen, balans
             </ComposedChart>
           </ResponsiveContainer>
         </section>
-
-        <section className={`${KAART} p-4 md:p-5`}>
+    </>),
+    energie: (<>
+        <section className={`${KAART} mb-3 p-4 md:p-5`}>
           <h2 className="mb-1 font-semibold text-gray-200">Energiestromen</h2>
-          <p className="mb-2 text-xs text-gray-500">Wat de accu, zon en het net daadwerkelijk deden (werkelijke VRM-data, geen planning)</p>
-          <EnergieStromenChart />
+          <p className="mb-2 text-xs text-gray-500">{aan.vrmplan ? 'Vol is wat accu, zon en net echt deden, licht is wat VRM verwacht. Gestippelde lijn: het accu-doel.' : 'Wat de accu, zon en het net daadwerkelijk deden (werkelijke VRM-data, geen planning)'}</p>
+          <EnergieStromenChart plan={aan.vrmplan ? vrmPlan : null} nu={nu} />
         </section>
+    </>),
+  };
+
+  return (
+    <main className="min-h-screen bg-gray-950 text-gray-50">
+      <div className="mx-auto max-w-5xl px-4 py-5 md:py-8">
+        <TabBar />
+
+        <IndeelKnop aan={aan} onWissel={wisselModule} onSchuif={schuifModule} fout={indeelFout} />
+
+        {aan.volgorde.map((id) => (aan[id] ? <Fragment key={id}>{blokken[id]}</Fragment> : null))}
       </div>
     </main>
   );

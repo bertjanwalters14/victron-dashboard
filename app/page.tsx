@@ -2,6 +2,10 @@ import EssClient from './EssClient';
 import { neon } from '@neondatabase/serverless';
 import { parseSchedule } from '@/lib/schedule';
 import { vandaagNl, planKeuze } from '@/lib/knoppen';
+import { leesModules } from '@/lib/modules';
+import { haalPrijzen } from '@/lib/prijzen';
+import { haalVrmPlan } from '@/lib/vrm';
+import { nlVandaagStr, nlDagVensterSec } from '@/lib/tijd';
 
 // Altijd vers renderen: elke refresh leest direct de laatste stand uit de DB
 // (voorkomt het "stale-while-revalidate"-effect waarbij je 2x moet verversen).
@@ -19,6 +23,12 @@ export default async function EssPage() {
   let verkoopPauzeSchedule = parseSchedule(null);
   let reserveSoc = 25;
   let cellen: any = null;
+  let modules = leesModules(null);
+  // Prijzen en VRM-planning komen van buiten; een storing daar mag de pagina niet breken.
+  const [prijzen, plan] = await Promise.all([
+    haalPrijzen().catch((e) => { console.error('Prijzen:', e); return []; }),
+    haalVrmPlan(nlDagVensterSec(nlVandaagStr()).start, Math.floor(Date.now() / 900000)).catch((e) => { console.error('VRM-planning:', e); return null; }),
+  ]);
 
   try {
     const sql = neon(process.env.DATABASE_URL!);
@@ -31,10 +41,11 @@ export default async function EssPage() {
     }
     const inst = await sql`SELECT sleutel, waarde FROM instellingen WHERE sleutel IN (
       'balans_overslaan', 'balans_plan', 'keep_charged', 'verkoop_pauze', 'reserve_soc',
-      'keep_charged_schedule', 'verkoop_pauze_schedule'
+      'keep_charged_schedule', 'verkoop_pauze_schedule', 'modules'
     )`;
     const m: any = {};
     inst.forEach((r: any) => { m[r.sleutel] = r.waarde; });
+    modules = leesModules(m['modules']);
     balansOverslaan = m['balans_overslaan'] === vandaagNl();
     balansPlan = planKeuze(m['balans_plan']);
     keepCharged = m['keep_charged'] === 'true';
@@ -52,5 +63,6 @@ export default async function EssPage() {
     balansOverslaan={balansOverslaan} balansPlan={balansPlan} keepCharged={keepCharged} verkoopPauze={verkoopPauze}
     keepChargedSchedule={keepChargedSchedule} verkoopPauzeSchedule={verkoopPauzeSchedule}
     reserveSoc={reserveSoc}
+    modules={modules} prijzen={prijzen} vrmPlan={plan} nu={Date.now()}
   />;
 }

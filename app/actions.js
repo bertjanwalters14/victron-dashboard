@@ -5,6 +5,7 @@ import { revalidatePath, updateTag } from 'next/cache';
 import { cookies } from 'next/headers';
 import { sessieTokenOk, SESSIE_COOKIE } from '@/lib/auth';
 import { vandaagNl, morgenNl } from '@/lib/knoppen';
+import { leesModules } from '@/lib/modules';
 
 // Elke actie is een openbaar POST-eindpunt, dus controleert zelf de sessie (de proxy doet dat ook, dit is de tweede slot).
 async function vereisInlog() {
@@ -172,4 +173,17 @@ export async function vraagPush() {
   `;
   updateTag('knoppen');
   return Number(token);
+}
+
+// Server action: welke onderdelen van de livepagina zichtbaar zijn. Alleen weergave: geen push, raakt de sturing niet.
+export async function setModules(keuze) {
+  await vereisInlog();
+  const sql = neon(process.env.DATABASE_URL);
+  await sql`
+    INSERT INTO instellingen (sleutel, waarde, bijgewerkt)
+    VALUES ('modules', ${JSON.stringify(leesModules(JSON.stringify(keuze)))}, NOW())
+    ON CONFLICT (sleutel) DO UPDATE SET
+      waarde = EXCLUDED.waarde, bijgewerkt = EXCLUDED.bijgewerkt
+  `;
+  revalidatePath('/');
 }
