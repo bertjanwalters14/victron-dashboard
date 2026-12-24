@@ -179,20 +179,23 @@ function berekenCycli(maanden) {
 }
 
 // Prijzen per kWh voor één maandrij. Alles null als het niet te berekenen is (dan toont de tabel "–").
+//  inkoop = wat je gemiddeld betaalde per kWh die je uit het net haalde (inkoopkosten / afname): hoe slim je koopt
 //  netto = wat een verbruikte kWh echt kostte: netto kosten (na teruglevering) gedeeld door het verbruik; in de zomer laag of negatief door zon
 //  markt = gemiddelde all-in uurprijs van die maand; vorig = dezelfde maand een jaar eerder
 function prijzenPerKwh(m) {
+  const afname = m.importKwhMetInkoop != null ? m.importKwhMetInkoop : m.importKwh;
+  const inkoop = m.inkoopKosten != null && m.inkoopKosten !== 0 && afname > 0 ? m.inkoopKosten / afname : null;
   const netto = m.verbruikKwh > 0 ? m.nettoKosten / m.verbruikKwh : null;
   const markt = m.marktDagen > 0 ? m.marktSom / m.marktDagen : (MARKT_GEM[m.key] ?? null);
   const vorig = MARKT_GEM[vorigJaarKey(m.key)] ?? null;
-  return { netto, markt, vorig };
+  return { inkoop, netto, markt, vorig };
 }
 
 const eur3 = (x) => (x == null ? '–' : `€${x.toFixed(3).replace('.', ',')}`);
 
 function PrijsTabel({ maanden }) {
   const rijen = maanden.map(m => ({ m, ...prijzenPerKwh(m) }));
-  if (!rijen.some(r => r.netto != null || r.markt != null)) return null;
+  if (!rijen.some(r => r.inkoop != null || r.netto != null || r.markt != null)) return null;
   return (
     <div className="bg-gray-800 rounded-xl overflow-hidden mt-3">
       <p className="text-gray-300 text-sm font-medium px-3 pt-3 sm:px-4">Prijs per kWh</p>
@@ -200,13 +203,14 @@ function PrijsTabel({ maanden }) {
         <thead>
           <tr className="text-gray-400 text-[11px] sm:text-xs border-b border-gray-700">
             <th className="text-left font-normal p-2 sm:p-3">Maand</th>
+            <th className="text-right font-normal p-2 sm:p-3" title="Uit het net gehaald: inkoopkosten gedeeld door de afgenomen kWh">Inkoop</th>
             <th className="text-right font-normal p-2 sm:p-3" title="Netto kosten (na teruglevering) gedeeld door je verbruik">Netto/verbruik</th>
             <th className="text-right font-normal p-2 sm:p-3" title="Gemiddelde all-in uurprijs van de maand">Markt</th>
-            <th className="text-right font-normal p-2 sm:p-3" title="Markt tegenover dezelfde maand een jaar eerder">Markt vs vorig jaar</th>
+            <th className="text-right font-normal p-2 sm:p-3 hidden sm:table-cell" title="Markt tegenover dezelfde maand een jaar eerder">Markt vs vorig jaar</th>
           </tr>
         </thead>
         <tbody>
-          {rijen.map(({ m, netto, markt, vorig }) => {
+          {rijen.map(({ m, inkoop, netto, markt, vorig }) => {
             const verschil = markt != null && vorig != null ? (markt / vorig - 1) * 100 : null;
             return (
               <tr key={m.key} className="border-b border-gray-700/50 last:border-0">
@@ -214,9 +218,10 @@ function PrijsTabel({ maanden }) {
                   {maandNaam(m.jaar, m.maandIdx)}
                   {m.deel && <span className="text-gray-500 text-[10px] sm:text-xs ml-1 whitespace-nowrap normal-case">({m.deel})</span>}
                 </td>
+                <td className="p-2 sm:p-3 text-right text-gray-300 whitespace-nowrap">{eur3(inkoop)}</td>
                 <td className="p-2 sm:p-3 text-right text-gray-300 whitespace-nowrap">{eur3(netto)}</td>
                 <td className="p-2 sm:p-3 text-right text-gray-300 whitespace-nowrap">{eur3(markt)}</td>
-                <td className={`p-2 sm:p-3 text-right whitespace-nowrap ${verschil == null ? 'text-gray-500' : verschil > 0 ? 'text-red-400' : 'text-green-400'}`}>
+                <td className={`hidden sm:table-cell p-2 sm:p-3 text-right whitespace-nowrap ${verschil == null ? 'text-gray-500' : verschil > 0 ? 'text-red-400' : 'text-green-400'}`}>
                   {verschil == null ? '–' : `${verschil > 0 ? '+' : ''}${verschil.toFixed(0)}%`}
                 </td>
               </tr>
@@ -225,6 +230,7 @@ function PrijsTabel({ maanden }) {
         </tbody>
       </table>
       <p className="text-gray-500 text-[11px] sm:text-xs px-3 pb-3 sm:px-4">
+        Inkoop = wat een kWh uit het net je kostte: laat zien of je in goedkope uren koopt.
         Netto/verbruik = wat een verbruikte kWh je echt kostte: inkoop min teruglevering, gedeeld door je verbruik.
         Markt = gemiddelde all-in uurprijs van de maand (ongewogen). Ligt netto onder de markt, dan scheelt dat door
         je zon, accu en teruglevering. Een streepje betekent geen kWh-gegevens voor die maand.
