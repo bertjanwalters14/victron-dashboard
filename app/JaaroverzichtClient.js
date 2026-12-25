@@ -130,6 +130,7 @@ function berekenMaanden(data) {
         deel: splits ? (voorDeNegende ? '1 t/m 8 nov' : 'vanaf 9 nov') : null,
         nettoKosten: 0, voorschot: 0, dagen: 0,
         verbruikKwh: 0, importKwh: 0, inkoopKosten: 0, importKwhMetInkoop: 0, marktSom: 0, marktDagen: 0,
+        perDag: [],
       });
     }
     const m = perMaand.get(key);
@@ -142,7 +143,9 @@ function berekenMaanden(data) {
     m.importKwh += parseFloat(r.net_import_kwh) || 0;
     if (r.markt_gem != null) { m.marktSom += parseFloat(r.markt_gem); m.marktDagen += 1; }
     m.nettoKosten += parseFloat(r.netto_kosten);
-    m.voorschot += VOORSCHOT_PER_MAAND / daysInMonth(d.getFullYear(), d.getMonth());
+    const dagVoorschot = VOORSCHOT_PER_MAAND / daysInMonth(d.getFullYear(), d.getMonth());
+    m.voorschot += dagVoorschot;
+    m.perDag.push({ datum: r.datum, kosten: parseFloat(r.netto_kosten), voorschot: dagVoorschot });
     m.dagen += 1;
     m.bron = 'vrm';
   }
@@ -239,6 +242,43 @@ function PrijsTabel({ maanden }) {
   );
 }
 
+const dagNaam = (datum) => new Date(datum + 'T12:00:00').toLocaleDateString('nl-NL', { weekday: 'short', day: 'numeric', month: 'short' });
+const bedrag = (x) => `${x > 0 ? '+' : ''}€${x.toFixed(2)}`;
+
+// Eén maand in de kostentabel. Tik erop voor wat elke dag erbij kwam (nieuwste bovenaan). De lopende maand staat open.
+// Maanden die uit de ANWB-app zijn overgenomen hebben geen dagen en zijn niet uit te klappen.
+function MaandRijen({ r, standaardOpen }) {
+  const dagen = [...(r.perDag || [])].sort((a, b) => b.datum.localeCompare(a.datum));
+  const [open, setOpen] = useState(standaardOpen);
+  const kan = dagen.length > 0;
+  return (
+    <>
+      <tr className={`border-b border-gray-700/50 last:border-0 ${kan ? 'cursor-pointer' : ''}`} onClick={kan ? () => setOpen(!open) : undefined}>
+        <td className="p-2 sm:p-3 capitalize">
+          {kan && (
+            <button type="button" aria-expanded={open} aria-label={`Dagen van ${maandNaam(r.jaar, r.maandIdx)}`}
+              className={`mr-1.5 inline-block text-gray-500 text-[10px] transition-transform ${open ? 'rotate-90' : ''}`}>▶</button>
+          )}
+          {maandNaam(r.jaar, r.maandIdx)}
+          {r.deel && <span className="text-gray-500 text-[10px] sm:text-xs ml-1 sm:ml-2 whitespace-nowrap normal-case">({r.deel})</span>}
+          {r.bron === 'anwb' && <span className="text-gray-600 text-[10px] sm:text-xs ml-1 sm:ml-2 whitespace-nowrap" title="Overgenomen uit de ANWB-app, geen VRM-data beschikbaar">(ANWB)</span>}
+        </td>
+        <td className="p-2 sm:p-3 text-right text-gray-300 whitespace-nowrap">€{r.nettoKosten.toFixed(2)}</td>
+        <td className="p-2 sm:p-3 text-right text-gray-300 whitespace-nowrap hidden sm:table-cell">€{r.voorschot.toFixed(2)}</td>
+        <td className={`p-2 sm:p-3 text-right font-medium whitespace-nowrap ${r.saldo <= 0 ? 'text-green-400' : 'text-red-400'}`}>{bedrag(r.saldo)}</td>
+      </tr>
+      {open && dagen.map(d => (
+        <tr key={d.datum} className="border-b border-gray-700/30 text-gray-400">
+          <td className="py-1.5 pr-2 pl-7 sm:pl-9">{dagNaam(d.datum)}</td>
+          <td className="py-1.5 px-2 sm:px-3 text-right whitespace-nowrap">€{d.kosten.toFixed(2)}</td>
+          <td className="py-1.5 px-2 sm:px-3 text-right whitespace-nowrap hidden sm:table-cell">€{d.voorschot.toFixed(2)}</td>
+          <td className={`py-1.5 px-2 sm:px-3 text-right whitespace-nowrap ${d.kosten - d.voorschot <= 0 ? 'text-green-400' : 'text-red-400'}`}>{bedrag(d.kosten - d.voorschot)}</td>
+        </tr>
+      ))}
+    </>
+  );
+}
+
 function CyclusSectie({ cyclus, isHuidig }) {
   const [open, setOpen] = useState(isHuidig); // lopend jaar staat open, afgesloten jaren dicht
 
@@ -290,20 +330,7 @@ function CyclusSectie({ cyclus, isHuidig }) {
               </tr>
             </thead>
             <tbody>
-              {cyclus.maanden.map(r => (
-                <tr key={r.key} className="border-b border-gray-700/50 last:border-0">
-                  <td className="p-2 sm:p-3 capitalize">
-                    {maandNaam(r.jaar, r.maandIdx)}
-                    {r.deel && <span className="text-gray-500 text-[10px] sm:text-xs ml-1 sm:ml-2 whitespace-nowrap normal-case">({r.deel})</span>}
-                    {r.bron === 'anwb' && <span className="text-gray-600 text-[10px] sm:text-xs ml-1 sm:ml-2 whitespace-nowrap" title="Overgenomen uit de ANWB-app, geen VRM-data beschikbaar">(ANWB)</span>}
-                  </td>
-                  <td className="p-2 sm:p-3 text-right text-gray-300 whitespace-nowrap">€{r.nettoKosten.toFixed(2)}</td>
-                  <td className="p-2 sm:p-3 text-right text-gray-300 whitespace-nowrap hidden sm:table-cell">€{r.voorschot.toFixed(2)}</td>
-                  <td className={`p-2 sm:p-3 text-right font-medium whitespace-nowrap ${r.saldo <= 0 ? 'text-green-400' : 'text-red-400'}`}>
-                    {r.saldo > 0 ? '+' : ''}€{r.saldo.toFixed(2)}
-                  </td>
-                </tr>
-              ))}
+              {cyclus.maanden.map((r, n) => <MaandRijen key={r.key} r={r} standaardOpen={isHuidig && n === cyclus.maanden.length - 1} />)}
             </tbody>
           </table>
         </div>
